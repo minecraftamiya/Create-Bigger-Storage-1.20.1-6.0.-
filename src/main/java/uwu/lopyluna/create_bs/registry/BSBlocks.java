@@ -9,6 +9,7 @@ import net.minecraft.client.renderer.RenderType;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.item.CreativeModeTabs;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.SoundType;
@@ -92,6 +93,8 @@ public class BSBlocks {
                 })
                 .onRegister(connectedTextures(() -> new TieredVaultCTBehaviour(tier)))
                 .item((blockEntry, properties) -> new TieredVaultItem(blockEntry, properties, tier))
+                // The vault tab already contributes these items to vanilla search.
+                .removeTab(CreativeModeTabs.SEARCH)
                 .build();
 
         return block.register();

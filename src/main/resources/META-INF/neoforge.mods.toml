@@ -4,7 +4,7 @@ license="MIT"
 
 [[mods]]
 modId="create_bs"
-version="1.1.1-1.21.1"
+version="1.1.2-1.21.1"
 displayName="Create Better Storages"
 authors="LopyLuna"
 description='''
