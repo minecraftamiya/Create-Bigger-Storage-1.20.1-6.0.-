@@ -15,6 +15,19 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
 public class SeeThroughVaultRenderer extends SmartBlockEntityRenderer<TieredVaultBlockEntity> {
+    private static final int MAX_ITEMS = 8;
+    private static final int RENDER_DISTANCE = 32;
+    private static final Vec3[] OFFSETS = createOffsets();
+
+    private static Vec3[] createOffsets() {
+        RandomSource random = RandomSource.create(34721L);
+        Vec3[] offsets = new Vec3[128];
+        for (int i = 0; i < offsets.length; i++) {
+            offsets[i] = VecHelper.offsetRandomly(Vec3.ZERO, random, 0.35f);
+        }
+        return offsets;
+    }
+
     public SeeThroughVaultRenderer(BlockEntityRendererProvider.Context context) {
         super(context);
     }
@@ -24,21 +37,22 @@ public class SeeThroughVaultRenderer extends SmartBlockEntityRenderer<TieredVaul
         super.renderSafe(blockEntity, partialTicks, ms, buffer, light, overlay);
 
         BlockPos pos = blockEntity.getBlockPos();
-        int maxItems = (int) (blockEntity.getInventoryOfBlock().getSlots() * 0.5);
-        for (int slot = 0; slot < maxItems; slot++) {
-            ItemStack stack = blockEntity.getInventoryOfBlock().getStackInSlot(slot);
-            if (!stack.isEmpty()) {
-                renderItem(pos, ms, buffer, light, overlay, stack, slot);
-            }
+        Vec3 camera = Minecraft.getInstance().gameRenderer.getMainCamera().getPosition();
+        if (pos.distToCenterSqr(camera) > RENDER_DISTANCE * RENDER_DISTANCE) return;
+
+        var inventory = blockEntity.getInventoryOfBlock();
+        int shown = 0;
+        for (int slot = 0; slot < inventory.getSlots() && shown < MAX_ITEMS; slot++) {
+            ItemStack stack = inventory.getStackInSlot(slot);
+            if (stack.isEmpty()) continue;
+            renderItem(pos, ms, buffer, light, overlay, stack, shown++);
         }
     }
 
     protected void renderItem(BlockPos pos, PoseStack ms, MultiBufferSource buffer, int light, int overlay, ItemStack stack, int slot) {
         ms.pushPose();
         Minecraft mc = Minecraft.getInstance();
-        RandomSource r = RandomSource.create((long) pos.hashCode() * (slot + 1L));
-
-        Vec3 vec = VecHelper.offsetRandomly(Vec3.ZERO, r, 0.35f);
+        Vec3 vec = OFFSETS[Math.floorMod(pos.hashCode() + slot, OFFSETS.length)];
         float time = AnimationTickHolder.getRenderTime() / 20;
         float angle = time % 360f;
         float timeOffset = (slot * 57.2958f) % 360f;

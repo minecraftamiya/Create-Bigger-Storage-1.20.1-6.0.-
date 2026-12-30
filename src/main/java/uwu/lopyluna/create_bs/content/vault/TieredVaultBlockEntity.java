@@ -19,10 +19,8 @@ import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.IItemHandlerModifiable;
 import net.neoforged.neoforge.items.ItemStackHandler;
 import net.neoforged.neoforge.items.wrapper.CombinedInvWrapper;
-import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import uwu.lopyluna.create_bs.content.TierMaterials;
-import uwu.lopyluna.create_bs.registry.BSBlockEntities;
 
 import java.util.List;
 import java.util.Objects;
@@ -37,7 +35,11 @@ public class TieredVaultBlockEntity extends SmartBlockEntity implements IMultiBl
     protected boolean updateConnectivity;
     protected int radius;
     protected int length;
-    protected Direction.Axis axis;
+    private static final int SYNC_INTERVAL = 5;
+    private boolean comparatorPending;
+    private boolean syncPending;
+    private boolean retryCapability;
+    private TieredVaultBlockEntity[] cachedParts;
     protected final TierMaterials tierMaterials;
 
     public TieredVaultBlockEntity(BlockEntityType<?> type, BlockPos pos, BlockState state, TierMaterials tierMaterials) {
@@ -48,9 +50,12 @@ public class TieredVaultBlockEntity extends SmartBlockEntity implements IMultiBl
             @Override
             protected void onContentsChanged(int slot) {
                 super.onContentsChanged(slot);
-                updateComparators();
-                setChanged();
-                sendData();
+                if (level == null || level.isClientSide()) return;
+                // Mark the actual storage chunk dirty without a redstone update per slot.
+                level.blockEntityChanged(worldPosition);
+                TieredVaultBlockEntity owner = getControllerBE();
+                if (owner != null) owner.comparatorPending = true;
+                syncPending = true;
             }
         };
 
@@ -70,17 +75,17 @@ public class TieredVaultBlockEntity extends SmartBlockEntity implements IMultiBl
         ConnectivityHandler.formMulti(this);
     }
 
-    protected void updateComparators() {
-        TieredVaultBlockEntity controllerBE = getControllerBE();
-        if (controllerBE == null || level == null) return;
-
-        level.blockEntityChanged(controllerBE.worldPosition);
-
-        BlockPos pos = controllerBE.getBlockPos();
-        for (int y = 0; y < controllerBE.radius; y++) {
-            for (int z = 0; z < (controllerBE.axis == Direction.Axis.X ? controllerBE.radius : controllerBE.length); z++) {
-                for (int x = 0; x < (controllerBE.axis == Direction.Axis.Z ? controllerBE.radius : controllerBE.length); x++) {
-                    level.updateNeighbourForOutputSignal(pos.offset(x, y, z), getBlockState().getBlock());
+    private void updateComparators() {
+        if (level == null || !isController()) return;
+        boolean alongZ = getBlockState().getValue(TieredVaultBlock.HORIZONTAL_AXIS) == Direction.Axis.Z;
+        int sizeX = alongZ ? radius : length;
+        int sizeZ = alongZ ? length : radius;
+        var block = getBlockState().getBlock();
+        for (int y = 0; y < radius; y++) {
+            for (int z = 0; z < sizeZ; z++) {
+                for (int x = 0; x < sizeX; x++) {
+                    BlockPos pos = worldPosition.offset(x, y, z);
+                    if (level.hasChunkAt(pos)) level.updateNeighbourForOutputSignal(pos, block);
                 }
             }
         }
@@ -99,6 +104,21 @@ public class TieredVaultBlockEntity extends SmartBlockEntity implements IMultiBl
 
         if (updateConnectivity) {
             updateConnectivity();
+        }
+        if (level == null || level.isClientSide() || isRemoved()) return;
+        if (comparatorPending) {
+            comparatorPending = false;
+            updateComparators();
+        }
+        long phase = level.getGameTime() + worldPosition.hashCode();
+        if (syncPending && phase % SYNC_INTERVAL == 0) {
+            syncPending = false;
+            sendData();
+        }
+        // Providers can cache a null result. Let them retry after a chunk reload.
+        if (retryCapability && phase % 20 == 0) {
+            retryCapability = false;
+            invalidateCapabilities();
         }
     }
 
@@ -120,9 +140,11 @@ public class TieredVaultBlockEntity extends SmartBlockEntity implements IMultiBl
     @Override
     @SuppressWarnings("unchecked")
     public TieredVaultBlockEntity getControllerBE() {
-        if (isController() || level == null) return this;
+        if (isController()) return this;
+        if (level == null || !level.hasChunkAt(controller)) return null;
         BlockEntity blockEntity = level.getBlockEntity(controller);
-        if (blockEntity instanceof TieredVaultBlockEntity vault) return vault;
+        if (blockEntity instanceof TieredVaultBlockEntity vault && vault.tierMaterials == tierMaterials
+                && !vault.isRemoved() && vault.isController()) return vault;
         return null;
     }
 
@@ -140,7 +162,8 @@ public class TieredVaultBlockEntity extends SmartBlockEntity implements IMultiBl
             level.setBlock(worldPosition, state, 22);
         }
 
-        itemHandlerCache = null;
+        clearInventoryCache();
+        comparatorPending = isController();
         setChanged();
         sendData();
     }
@@ -151,7 +174,8 @@ public class TieredVaultBlockEntity extends SmartBlockEntity implements IMultiBl
         if (controller.equals(this.controller)) return;
 
         this.controller = controller;
-        itemHandlerCache = null;
+        clearInventoryCache();
+        comparatorPending = isController();
         setChanged();
         sendData();
     }
@@ -174,22 +198,22 @@ public class TieredVaultBlockEntity extends SmartBlockEntity implements IMultiBl
         lastKnownPos = null;
 
         if (compound.contains("LastKnownPos")) {
-    lastKnownPos = NbtUtils.readBlockPos(compound, "LastKnownPos").orElse(null);
+            lastKnownPos = NbtUtils.readBlockPos(compound, "LastKnownPos").orElse(null);
         }
         if (compound.contains("Controller")) {
-    controller = NbtUtils.readBlockPos(compound, "Controller").orElse(null);
+            controller = NbtUtils.readBlockPos(compound, "Controller").orElse(null);
         }
 
         if (isController()) {
-            radius = compound.getInt("Size");
-            length = compound.getInt("Length");
+            radius = Math.max(1, compound.getInt("Size"));
+            length = Math.max(1, compound.getInt("Length"));
         }
 
         if (compound.contains("Inventory")) {
             inventory.deserializeNBT(registries, compound.getCompound("Inventory"));
         }
 
-        itemHandlerCache = null;
+        if (cachedParts != null) clearInventoryCache();
 
         if (!clientPacket) return;
 
@@ -231,55 +255,74 @@ public class TieredVaultBlockEntity extends SmartBlockEntity implements IMultiBl
         for (int i = 0; i < inventory.getSlots(); i++) {
             inventory.setStackInSlot(i, i < handler.getSlots() ? handler.getStackInSlot(i) : ItemStack.EMPTY);
         }
-        itemHandlerCache = null;
+        clearInventoryCache();
     }
 
-    /**
-     * NeoForge 1.21 block capabilities are provided through registration rather than overriding
-     * getCapability on the block entity. Register this method as the provider target later.
-     */
+    // Every member shares one handler. Detach the entire group before notifying listeners.
+    private void clearInventoryCache() {
+        TieredVaultBlockEntity[] parts = cachedParts;
+        if (parts == null) {
+            if (level != null) invalidateCapabilities();
+            return;
+        }
+        for (var part : parts) {
+            part.itemHandlerCache = null;
+            part.cachedParts = null;
+        }
+        for (var part : parts) {
+            if (part.level != null) part.invalidateCapabilities();
+        }
+    }
+
+    @Override
+    public void invalidate() {
+        clearInventoryCache();
+        super.invalidate();
+    }
+
+    @Override
+    public void onChunkUnloaded() {
+        super.onChunkUnloaded();
+        clearInventoryCache();
+    }
+
     public @Nullable IItemHandler getItemHandler(@Nullable Direction side) {
-        initCapabilityCache();
+        if (level == null || isRemoved() || isChunkUnloaded()) return null;
+        if (itemHandlerCache == null) {
+            TieredVaultBlockEntity owner = getControllerBE();
+            if (owner != null && owner.itemHandlerCache == null) owner.buildInventoryCache();
+        }
+        retryCapability = itemHandlerCache == null;
         return itemHandlerCache;
     }
 
-    private void initCapabilityCache() {
-        if (itemHandlerCache != null) return;
-
-        if (!isController()) {
-            TieredVaultBlockEntity controllerBE = getControllerBE();
-            if (controllerBE == null) return;
-            controllerBE.initCapabilityCache();
-            itemHandlerCache = controllerBE.itemHandlerCache;
-            return;
-        }
-
+    private void buildInventoryCache() {
+        if (level == null || !isController() || isChunkUnloaded()) return;
         boolean alongZ = TieredVaultBlock.getVaultBlockAxis(getBlockState(), tierMaterials) == Direction.Axis.Z;
-        IItemHandlerModifiable[] invs = new IItemHandlerModifiable[length * radius * radius];
-
-        for (int yOffset = 0; yOffset < length; yOffset++) {
-            for (int xOffset = 0; xOffset < radius; xOffset++) {
-                for (int zOffset = 0; zOffset < radius; zOffset++) {
-                    BlockPos vaultPos = alongZ
-                            ? worldPosition.offset(xOffset, zOffset, yOffset)
-                            : worldPosition.offset(yOffset, xOffset, zOffset);
-
-                    TieredVaultBlockEntity vaultAt = null;
-                    if (level != null) {
-                        vaultAt = ConnectivityHandler.partAt(
-                                BSBlockEntities.VAULTS.get(tierMaterials).get(),
-                                level,
-                                vaultPos
-                        );
-                    }
-
-                    invs[yOffset * radius * radius + xOffset * radius + zOffset] =
-                            vaultAt != null ? vaultAt.inventory : new ItemStackHandler();
+        int count = length * radius * radius;
+        if (count <= 0) return;
+        var parts = new TieredVaultBlockEntity[count];
+        var handlers = new IItemHandlerModifiable[count];
+        int index = 0;
+        // Preserve the original slot ordering for automation and contraptions.
+        for (int i = 0; i < length; i++) {
+            for (int j = 0; j < radius; j++) {
+                for (int k = 0; k < radius; k++) {
+                    BlockPos pos = alongZ ? worldPosition.offset(j, k, i) : worldPosition.offset(i, j, k);
+                    if (!level.hasChunkAt(pos)) return;
+                    if (!(level.getBlockEntity(pos) instanceof TieredVaultBlockEntity part)
+                            || part.isRemoved() || part.isChunkUnloaded() || part.tierMaterials != tierMaterials
+                            || !worldPosition.equals(part.getController())) return;
+                    parts[index] = part;
+                    handlers[index++] = part.inventory;
                 }
             }
         }
-
-        itemHandlerCache = new VersionedInventoryWrapper(new CombinedInvWrapper(invs));
+        var combined = new VersionedInventoryWrapper(new CombinedInvWrapper(handlers));
+        for (var part : parts) {
+            part.cachedParts = parts;
+            part.itemHandlerCache = combined;
+        }
     }
 
     public static int getMaxLength(int radius, TierMaterials tier) {
@@ -297,7 +340,8 @@ public class TieredVaultBlockEntity extends SmartBlockEntity implements IMultiBl
         if (level != null && TieredVaultBlock.isVault(state, tierMaterials)) {
             level.setBlock(getBlockPos(), state.setValue(TieredVaultBlock.LARGE, radius > 2), 6);
         }
-        itemHandlerCache = null;
+        clearInventoryCache();
+        comparatorPending = isController();
         setChanged();
     }
 
